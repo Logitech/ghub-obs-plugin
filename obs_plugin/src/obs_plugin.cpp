@@ -6,6 +6,22 @@
 
 using namespace logi::applets::obs_plugin;
 
+namespace
+{
+    struct IntegrationIds
+    {
+        std::string guid;
+        std::string instance;
+    };
+
+    // The websocket thread writes the IDs, so callers on other threads must take a copy under the lock.
+    IntegrationIds get_integration_ids()
+    {
+        std::lock_guard<std::mutex> il(m_initialization_mutex);
+        return IntegrationIds { m_integration_guid, m_integration_instance };
+    }
+}  // namespace
+
 /*
 Helpful resources: https://obsproject.com/docs/reference-modules.html
 */
@@ -138,27 +154,24 @@ bool logi::applets::obs_plugin::connect()
         return false;
     }
 
+    std::unique_lock<std::mutex> lk(m_lock);
+
+    m_websocket_open = false;
+
+    if (nullptr == m_websocket_thread)
     {
-        std::lock_guard<std::mutex> wl(m_lock);
-
-        m_websocket_open = false;
-
-        if (nullptr == m_websocket_thread)
-        {
-            m_websocket_thread.reset(new std::thread(&_run_forever));
-        }
+        m_websocket_thread.reset(new std::thread(&_run_forever));
     }
 
-    std::unique_lock<std::mutex> lk(m_compressor_ready_mutex);
-    m_compressor_ready_cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(1));
-
-    std::lock_guard<std::mutex> rl(m_lock);
-    return m_websocket_open;
+    return m_compressor_ready_cv.wait_for(lk, std::chrono::seconds(1), [] {
+        return m_websocket_open;
+    });
 }
 
 
 void logi::applets::obs_plugin::disconnect()
 {
+    std::thread *websocket_thread = nullptr;
     {
         std::lock_guard<std::mutex> wl(m_lock);
 
@@ -169,19 +182,23 @@ void logi::applets::obs_plugin::disconnect()
         }
 
         m_websocket.stop();
+        websocket_thread = m_websocket_thread.get();
     }
 
-    m_websocket_thread->join();
+    // Join without m_lock held, because the websocket thread and its handlers take m_lock.
+    websocket_thread->join();
 
     {
         std::lock_guard<std::mutex> wl(m_lock);
         m_websocket_thread.reset();
+        m_websocket_open = false;
     }
 
-    m_websocket_open = false;
-
-    m_integration_guid.clear();
-    m_integration_instance.clear();
+    {
+        std::lock_guard<std::mutex> il(m_initialization_mutex);
+        m_integration_guid.clear();
+        m_integration_instance.clear();
+    }
 }
 
 
@@ -201,9 +218,13 @@ void logi::applets::obs_plugin::_run_forever()
         ws_client::connection_ptr connection = _create_connection();
         if (connection)
         {
-            auto conn = m_websocket.connect(connection);
+            m_websocket.connect(std::move(connection));
         }
     }
+
+    // run() blocks until stop() and dispatches handlers that take m_lock, so it must run without the lock.
+    // The endpoint is safe to use here: stop() is the only call made on it from another thread.
+    // coverity[missing_lock : FALSE]
     m_websocket.run();
 }
 
@@ -396,11 +417,14 @@ void logi::applets::obs_plugin::websocket_message_handler(const websocketpp::con
                 std::string new_integration_guid = instance_info_payload["integrationGuid"].get<std::string>();
                 std::string new_integration_instance = instance_info_payload["instanceGuid"].get<std::string>();
 
-                if (m_integration_guid.empty() && !new_integration_guid.empty() && m_integration_instance.empty()
-                    && !new_integration_instance.empty())
                 {
-                    m_integration_guid = new_integration_guid;
-                    m_integration_instance = new_integration_instance;
+                    std::lock_guard<std::mutex> il(m_initialization_mutex);
+                    if (m_integration_guid.empty() && !new_integration_guid.empty() && m_integration_instance.empty()
+                        && !new_integration_instance.empty())
+                    {
+                        m_integration_guid = std::move(new_integration_guid);
+                        m_integration_instance = std::move(new_integration_instance);
+                    }
                 }
 
                 m_initialization_cv.notify_all();
@@ -491,9 +515,9 @@ bool logi::applets::obs_plugin::initialize_actions()
 
     // Await initialization details
     std::unique_lock<std::mutex> lk(m_initialization_mutex);
-    m_initialization_cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(1));
-
-    return !m_integration_instance.empty() && !m_integration_guid.empty();
+    return m_initialization_cv.wait_for(lk, std::chrono::seconds(1), [] {
+        return !m_integration_instance.empty() && !m_integration_guid.empty();
+    });
 }
 
 
@@ -504,6 +528,8 @@ void logi::applets::obs_plugin::uninitialize_actions()
         return;
     }
 
+    const IntegrationIds ids = get_integration_ids();
+
     // clang-format off
     nlohmann::json uninitalize_actions =
     {
@@ -512,7 +538,7 @@ void logi::applets::obs_plugin::uninitialize_actions()
         { "payload",
             {
                 { "integrationIdentifier", s_integration_identifier },
-                { "instanceGuid", m_integration_instance },
+                { "instanceGuid", ids.instance },
                 { "sdkType", "ACTION" }
             }
         }
@@ -584,6 +610,8 @@ void logi::applets::obs_plugin::register_regular_actions()
     actions.push_back(register_action(actions::s_mic_unmute, "APPLET_OBS_MIC_UNMUTE"));
     actions.push_back(register_action(actions::s_mic_mute_toggle, "APPLET_OBS_MIC_MUTE_TOGGLE"));
 
+    const IntegrationIds ids = get_integration_ids();
+
     // clang-format off
     nlohmann::json register_actions =
     {
@@ -594,8 +622,8 @@ void logi::applets::obs_plugin::register_regular_actions()
                 { "actions", actions },
                 { "instance",
                     {
-                        { "integrationGuid", m_integration_guid },
-                        { "instanceGuid", m_integration_instance }
+                        { "integrationGuid", ids.guid },
+                        { "instanceGuid", ids.instance }
                     }
                 }
             }
@@ -607,7 +635,7 @@ void logi::applets::obs_plugin::register_regular_actions()
 
     if (new_actions != registered_regular_actions)
     {
-        registered_regular_actions = new_actions;
+        registered_regular_actions = std::move(new_actions);
         send_message(register_actions);
     }
 }
@@ -641,6 +669,8 @@ void logi::applets::obs_plugin::register_parameter_actions()
     actions.push_back(register_action(actions::s_mixer_unmute, "APPLET_OBS_MIXER_UNMUTE", mixers));
     actions.push_back(register_action(actions::s_mixer_mute_toggle, "APPLET_OBS_MIXER_MUTE_TOGGLE", mixers));
 
+    const IntegrationIds ids = get_integration_ids();
+
     // clang-format off
     nlohmann::json register_actions =
     {
@@ -651,8 +681,8 @@ void logi::applets::obs_plugin::register_parameter_actions()
                 { "actions", actions },
                 { "instance",
                     {
-                        { "integrationGuid", m_integration_guid },
-                        { "instanceGuid", m_integration_instance }
+                        { "integrationGuid", ids.guid },
+                        { "instanceGuid", ids.instance }
                     }
                 }
             }
@@ -664,7 +694,7 @@ void logi::applets::obs_plugin::register_parameter_actions()
 
     if (new_actions != registered_parametarized_actions)
     {
-        registered_parametarized_actions = new_actions;
+        registered_parametarized_actions = std::move(new_actions);
         send_message(register_actions);
     }
 }
@@ -1689,7 +1719,10 @@ void logi::applets::obs_plugin::start_loop()
 {
     if (!m_loop_thread.joinable())
     {
-        m_loop_thread_running = true;
+        {
+            std::lock_guard<std::mutex> wlock(m_thread_lock);
+            m_loop_thread_running = true;
+        }
         m_loop_thread = std::thread(&loop_function);
     }
 }

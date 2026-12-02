@@ -149,7 +149,7 @@ namespace logi
 
             uint32_t m_current_message_id = 1;
 
-            std::mutex m_compressor_ready_mutex;
+            // Signalled when m_websocket_open changes; waited on with m_lock.
             std::condition_variable m_compressor_ready_cv;
             static const long m_update_interval = 1000 / 1;  // 1 fps
 
